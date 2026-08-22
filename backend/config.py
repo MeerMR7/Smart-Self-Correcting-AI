@@ -103,7 +103,6 @@ def get_embeddings():
     Set EMBEDDING_PROVIDER=openai to use text-embedding-3-small instead.
     """
     settings = get_settings()
-
     if settings.embedding_provider == "openai":
         from langchain_openai import OpenAIEmbeddings
 
@@ -114,6 +113,38 @@ def get_embeddings():
         return OpenAIEmbeddings(
             model=settings.openai_embedding_model, api_key=settings.openai_api_key
         )
+
+    # If HF_API_TOKEN is set, prefer the remote HuggingFace Inference API
+    # embeddings implementation which does not require loading heavy models
+    # into local memory. This is useful for low-memory deployment targets.
+    hf_token = os.getenv("HF_API_TOKEN", "")
+    if hf_token:
+        try:
+            from langchain_community.embeddings import (
+                HuggingFaceInferenceAPIEmbeddings,
+            )
+        except Exception as exc:  # pragma: no cover - runtime import
+            raise RuntimeError(
+                "HuggingFaceInferenceAPIEmbeddings is not available; install the appropriate langchain community package"
+            ) from exc
+
+        # Try a few possible parameter names for compatibility across
+        # different versions of the library.
+        try:
+            return HuggingFaceInferenceAPIEmbeddings(
+                model=settings.hf_embedding_model, api_key=hf_token
+            )
+        except TypeError:
+            try:
+                return HuggingFaceInferenceAPIEmbeddings(
+                    model=settings.hf_embedding_model,
+                    huggingfacehub_api_token=hf_token,
+                )
+            except TypeError:
+                return HuggingFaceInferenceAPIEmbeddings(
+                    model=settings.hf_embedding_model,
+                    hf_hub_api_token=hf_token,
+                )
 
     from langchain_community.embeddings import HuggingFaceEmbeddings
 
