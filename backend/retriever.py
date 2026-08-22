@@ -1,0 +1,145 @@
+"""
+retriever.py
+------------
+FAISS vector store management: ingestion (chunk + embed + persist) and
+retrieval, wrapped behind a small singleton-style manager so main.py and
+nodes.py can share a single loaded index in memory.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
+
+from config import get_embeddings, get_settings
+
+_SEED_DOCS = [
+    Document(
+        page_content=(
+            "Corrective RAG (CRAG) is a retrieval-augmented generation strategy "
+            "that grades retrieved documents for relevance before generation. "
+            "If retrieved context is weak or irrelevant, CRAG triggers a query "
+            "rewrite and a web search fallback (e.g. via Tavily) to refresh the "
+            "context before the LLM generates an answer."
+        ),
+        metadata={"source": "seed:crag-overview"},
+    ),
+    Document(
+        page_content=(
+            "Self-RAG extends RAG with a reflection loop: after an answer is "
+            "generated, the system checks groundedness (is the answer supported "
+            "by the retrieved context, i.e. not hallucinated?) and answer "
+            "quality (does it actually address the user's question?). If either "
+            "check fails, the system regenerates or improves the answer, up to "
+            "a maximum number of retries."
+        ),
+        metadata={"source": "seed:self-rag-overview"},
+    ),
+    Document(
+        page_content=(
+            "LangGraph models an LLM application as a directed graph of nodes "
+            "and conditional edges over a shared state object, which makes it "
+            "well suited for building deterministic, inspectable CRAG and "
+            "Self-RAG pipelines with explicit branching logic."
+        ),
+        metadata={"source": "seed:langgraph-overview"},
+    ),
+]
+
+
+class VectorStoreManager:
+    """Lazily loads / creates a FAISS index and exposes retrieve + ingest."""
+
+    def __init__(self) -> None:
+        self._store: Optional[FAISS] = None
+        self._settings = get_settings()
+        self._splitter = RecursiveCharacterTextSplitter(
+            chunk_size=800,
+            chunk_overlap=120,
+            separators=["\n\n", "\n", ". ", " ", ""],
+        )
+
+    # ------------------------------------------------------------------
+    def _index_path(self) -> str:
+        return self._settings.faiss_index_dir
+
+    def _load_or_init(self) -> FAISS:
+        if self._store is not None:
+            return self._store
+
+        embeddings = get_embeddings()
+        path = self._index_path()
+
+        if os.path.isdir(path) and os.path.exists(os.path.join(path, "index.faiss")):
+            self._store = FAISS.load_local(
+                path, embeddings, allow_dangerous_deserialization=True
+            )
+        else:
+            # Bootstrap the index with a handful of seed documents describing
+            # CRAG / Self-RAG / LangGraph so the demo is useful out of the box.
+            self._store = FAISS.from_documents(_SEED_DOCS, embeddings)
+            os.makedirs(path, exist_ok=True)
+            self._store.save_local(path)
+
+        return self._store
+
+    # ------------------------------------------------------------------
+    def retrieve(self, query: str, k: Optional[int] = None) -> list[dict]:
+        store = self._load_or_init()
+        k = k or self._settings.retriever_top_k
+        results = store.similarity_search_with_relevance_scores(query, k=k)
+        docs = []
+        for doc, score in results:
+                # Soft filter: exclude any persisted chunk that mentions ChatGPT
+                content = doc.page_content or ""
+                if "chatgpt" in content.lower():
+                    # skip this chunk to avoid surfacing references to ChatGPT
+                    continue
+                docs.append(
+                    {
+                        "content": content,
+                        "source": doc.metadata.get("source", "unknown"),
+                        "score": float(score),
+                        "origin": "vectorstore",
+                    }
+                )
+        return docs
+
+    # ------------------------------------------------------------------
+    def ingest_text(self, text: str, source_name: str) -> tuple[int, int]:
+        store = self._load_or_init()
+        chunks = self._splitter.split_text(text)
+        docs = [
+            Document(page_content=chunk, metadata={"source": source_name})
+            for chunk in chunks
+        ]
+        if docs:
+            store.add_documents(docs)
+            store.save_local(self._index_path())
+
+        total_vectors = store.index.ntotal if store.index is not None else 0
+        return len(docs), total_vectors
+
+    # ------------------------------------------------------------------
+    def add_web_results(self, web_docs: list[dict]) -> None:
+        """Optionally persist fresh web-search context back into the index
+        so future queries benefit from it too."""
+        if not web_docs:
+            return
+        store = self._load_or_init()
+        docs = [
+            Document(
+                page_content=d["content"],
+                metadata={"source": d.get("source", "web")},
+            )
+            for d in web_docs
+        ]
+        store.add_documents(docs)
+        store.save_local(self._index_path())
+
+
+vector_store_manager = VectorStoreManager()
