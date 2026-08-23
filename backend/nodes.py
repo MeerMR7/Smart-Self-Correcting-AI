@@ -15,11 +15,8 @@ from __future__ import annotations
 import json
 import re
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
 from config import get_llm, get_settings
 from models import GraphState, GraphStep, SourceDocument
-from retriever import vector_store_manager
 
 
 def _extract_json(text: str) -> dict:
@@ -43,6 +40,8 @@ def _extract_json(text: str) -> dict:
 # 1. Retrieval node
 # ---------------------------------------------------------------------------
 def retrieve_node(state: GraphState) -> GraphState:
+    from retriever import vector_store_manager
+
     docs = vector_store_manager.retrieve(state.query)
     state.documents = docs
     state.steps.append(
@@ -70,6 +69,8 @@ Respond ONLY with a JSON object of the form:
 
 
 def grade_documents_node(state: GraphState) -> GraphState:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
     llm = get_llm(temperature=0.0)
 
     if not state.documents:
@@ -130,6 +131,8 @@ no explanation."""
 
 
 def rewrite_query_node(state: GraphState) -> GraphState:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
     llm = get_llm(temperature=0.2)
     messages = [
         SystemMessage(content=REWRITE_SYSTEM_PROMPT),
@@ -169,6 +172,7 @@ def web_search_node(state: GraphState) -> GraphState:
         return state
 
     from tavily import TavilyClient
+    from retriever import vector_store_manager
 
     client = TavilyClient(api_key=settings.tavily_api_key)
     try:
@@ -247,6 +251,8 @@ IMPROVE_SYSTEM_PROMPT = (
 
 
 def generate_answer_node(state: GraphState) -> GraphState:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
     llm = get_llm(temperature=0.1)
     context_block = "\n\n".join(
         f"[Source: {d['source']}]\n{d['content']}" for d in state.documents
@@ -298,6 +304,8 @@ Respond ONLY with JSON: {"grounded": "yes" | "no", "reason": "<short reason>"}
 
 
 def check_groundedness_node(state: GraphState) -> GraphState:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
     llm = get_llm(temperature=0.0)
     context_block = "\n\n".join(d["content"] for d in state.documents)
 
@@ -334,6 +342,8 @@ Respond ONLY with JSON: {"quality": "yes" | "no", "reason": "<short reason>"}
 
 
 def check_answer_quality_node(state: GraphState) -> GraphState:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
     llm = get_llm(temperature=0.0)
     messages = [
         SystemMessage(content=QUALITY_PROMPT),

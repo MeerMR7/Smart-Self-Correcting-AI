@@ -11,7 +11,8 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+# Defer importing the text splitter until instance initialization to avoid
+# pulling in heavy dependencies at module import time.
 
 from config import get_embeddings, get_settings
 
@@ -52,6 +53,8 @@ class VectorStoreManager:
     def __init__(self) -> None:
         self._store: Optional[FAISS] = None
         self._settings = get_settings()
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
         self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=800,
             chunk_overlap=120,
