@@ -133,19 +133,19 @@ def get_embeddings():
         # different versions of the wrapper.
         try:
             return HuggingFaceEndpointEmbeddings(
-                model_name=settings.hf_embedding_model,
+                model=settings.hf_embedding_model,
                 huggingfacehub_api_token=hf_token,
             )
         except TypeError:
             try:
                 return HuggingFaceEndpointEmbeddings(
-                    model_name=settings.hf_embedding_model,
+                    model=settings.hf_embedding_model,
                     hf_hub_api_token=hf_token,
                 )
             except TypeError:
                 try:
                     return HuggingFaceEndpointEmbeddings(
-                        model_name=settings.hf_embedding_model, api_key=hf_token
+                        model=settings.hf_embedding_model, api_key=hf_token
                     )
                 except TypeError as exc:
                     raise RuntimeError(
