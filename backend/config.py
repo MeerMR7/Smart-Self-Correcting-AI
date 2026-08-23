@@ -132,17 +132,17 @@ def get_embeddings():
         # different versions of the library.
         try:
             return HuggingFaceInferenceAPIEmbeddings(
-                model=settings.hf_embedding_model, api_key=hf_token
+                model_name=settings.hf_embedding_model, api_key=hf_token
             )
         except TypeError:
             try:
                 return HuggingFaceInferenceAPIEmbeddings(
-                    model=settings.hf_embedding_model,
+                    model_name=settings.hf_embedding_model,
                     huggingfacehub_api_token=hf_token,
                 )
             except TypeError:
                 return HuggingFaceInferenceAPIEmbeddings(
-                    model=settings.hf_embedding_model,
+                    model_name=settings.hf_embedding_model,
                     hf_hub_api_token=hf_token,
                 )
 
