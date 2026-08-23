@@ -120,31 +120,37 @@ def get_embeddings():
     hf_token = os.getenv("HF_API_TOKEN", "")
     if hf_token:
         try:
-            from langchain_community.embeddings import (
-                HuggingFaceInferenceAPIEmbeddings,
-            )
+            # Use the langchain_huggingface package which targets the
+            # current HuggingFace inference endpoints (avoids the retired
+            # api-inference.huggingface.co domain used by older helpers).
+            from langchain_huggingface import HuggingFaceEndpointEmbeddings
         except Exception as exc:  # pragma: no cover - runtime import
             raise RuntimeError(
-                "HuggingFaceInferenceAPIEmbeddings is not available; install the appropriate langchain community package"
+                "langchain_huggingface is not installed; please install the package (e.g. add 'langchain-huggingface' to requirements.txt)"
             ) from exc
 
         # Try a few possible parameter names for compatibility across
-        # different versions of the library.
+        # different versions of the wrapper.
         try:
-            return HuggingFaceInferenceAPIEmbeddings(
-                model_name=settings.hf_embedding_model, api_key=hf_token
+            return HuggingFaceEndpointEmbeddings(
+                model_name=settings.hf_embedding_model,
+                huggingfacehub_api_token=hf_token,
             )
         except TypeError:
             try:
-                return HuggingFaceInferenceAPIEmbeddings(
-                    model_name=settings.hf_embedding_model,
-                    huggingfacehub_api_token=hf_token,
-                )
-            except TypeError:
-                return HuggingFaceInferenceAPIEmbeddings(
+                return HuggingFaceEndpointEmbeddings(
                     model_name=settings.hf_embedding_model,
                     hf_hub_api_token=hf_token,
                 )
+            except TypeError:
+                try:
+                    return HuggingFaceEndpointEmbeddings(
+                        model_name=settings.hf_embedding_model, api_key=hf_token
+                    )
+                except TypeError as exc:
+                    raise RuntimeError(
+                        "Failed to construct HuggingFaceEndpointEmbeddings; constructor signature mismatch"
+                    ) from exc
 
     from langchain_community.embeddings import HuggingFaceEmbeddings
 
