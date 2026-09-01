@@ -43,6 +43,7 @@ class Settings(BaseModel):
     hf_embedding_model: str = os.getenv(
         "HF_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
     )
+    hf_api_token: str = os.getenv("HUGGINGFACEHUB_API_TOKEN", "")
 
     # --- Tavily -----------------------------------------------------------
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
@@ -98,11 +99,23 @@ def get_llm(temperature: float = 0.0):
 
 def get_embeddings():
     """
-    Returns an embeddings instance. Defaults to a local HuggingFace
-    sentence-transformers model (all-MiniLM-L6-v2), free & offline.
-    Set EMBEDDING_PROVIDER=openai to use text-embedding-3-small instead.
+    Returns an embeddings instance.
+
+    - "openai": OpenAI's hosted embedding API (text-embedding-3-small).
+      Requires OPENAI_API_KEY with billing enabled.
+    - "huggingface_api": HuggingFace's free hosted Inference API. Calls a
+      remote server to compute embeddings instead of loading the model
+      locally, so it avoids pulling in torch/sentence-transformers
+      (~1GB+) -- ideal for memory-constrained free-tier deployments
+      (e.g. Render/Railway free plans). Requires a free HUGGINGFACEHUB_API_TOKEN
+      from https://huggingface.co/settings/tokens
+    - "huggingface" (default): runs the model locally via sentence-transformers.
+      No API key needed, fully offline, but requires torch to be installed
+      and enough RAM to load it -- fine for local development, often too
+      heavy for free-tier hosting.
     """
     settings = get_settings()
+
     if settings.embedding_provider == "openai":
         from langchain_openai import OpenAIEmbeddings
 
@@ -114,43 +127,19 @@ def get_embeddings():
             model=settings.openai_embedding_model, api_key=settings.openai_api_key
         )
 
-    # If HF_API_TOKEN is set, prefer the remote HuggingFace Inference API
-    # embeddings implementation which does not require loading heavy models
-    # into local memory. This is useful for low-memory deployment targets.
-    hf_token = os.getenv("HF_API_TOKEN", "")
-    if hf_token:
-        try:
-            # Use the langchain_huggingface package which targets the
-            # current HuggingFace inference endpoints (avoids the retired
-            # api-inference.huggingface.co domain used by older helpers).
-            from langchain_huggingface import HuggingFaceEndpointEmbeddings
-        except Exception as exc:  # pragma: no cover - runtime import
-            raise RuntimeError(
-                "langchain_huggingface is not installed; please install the package (e.g. add 'langchain-huggingface' to requirements.txt)"
-            ) from exc
+    if settings.embedding_provider == "huggingface_api":
+        from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
 
-        # Try a few possible parameter names for compatibility across
-        # different versions of the wrapper.
-        try:
-            return HuggingFaceEndpointEmbeddings(
-                model=settings.hf_embedding_model,
-                huggingfacehub_api_token=hf_token,
+        if not settings.hf_api_token:
+            raise RuntimeError(
+                "HUGGINGFACEHUB_API_TOKEN is not set but "
+                "EMBEDDING_PROVIDER=huggingface_api. Get a free token at "
+                "https://huggingface.co/settings/tokens"
             )
-        except TypeError:
-            try:
-                return HuggingFaceEndpointEmbeddings(
-                    model=settings.hf_embedding_model,
-                    hf_hub_api_token=hf_token,
-                )
-            except TypeError:
-                try:
-                    return HuggingFaceEndpointEmbeddings(
-                        model=settings.hf_embedding_model, api_key=hf_token
-                    )
-                except TypeError as exc:
-                    raise RuntimeError(
-                        "Failed to construct HuggingFaceEndpointEmbeddings; constructor signature mismatch"
-                    ) from exc
+        return HuggingFaceInferenceAPIEmbeddings(
+            api_key=settings.hf_api_token,
+            model_name=settings.hf_embedding_model,
+        )
 
     from langchain_community.embeddings import HuggingFaceEmbeddings
 
