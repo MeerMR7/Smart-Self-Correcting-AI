@@ -29,7 +29,7 @@ class Settings(BaseModel):
 
     # --- Groq -----------------------------------------------------------
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
-    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
 
     # --- OpenAI ---------------------------------------------------------
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
@@ -44,6 +44,12 @@ class Settings(BaseModel):
         "HF_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
     )
     hf_api_token: str = os.getenv("HUGGINGFACEHUB_API_TOKEN", "")
+
+    # --- Google Gemini (free embeddings option) -----------------------------
+    google_api_key: str = os.getenv("GOOGLE_API_KEY", "")
+    google_embedding_model: str = os.getenv(
+        "GOOGLE_EMBEDDING_MODEL", "models/text-embedding-004"
+    )
 
     # --- Tavily -----------------------------------------------------------
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
@@ -102,13 +108,17 @@ def get_embeddings():
     Returns an embeddings instance.
 
     - "openai": OpenAI's hosted embedding API (text-embedding-3-small).
-      Requires OPENAI_API_KEY with billing enabled.
-    - "huggingface_api": HuggingFace's free hosted Inference API. Calls a
-      remote server to compute embeddings instead of loading the model
-      locally, so it avoids pulling in torch/sentence-transformers
-      (~1GB+) -- ideal for memory-constrained free-tier deployments
-      (e.g. Render/Railway free plans). Requires a free HUGGINGFACEHUB_API_TOKEN
-      from https://huggingface.co/settings/tokens
+      Very cheap (fractions of a cent for typical usage), requires
+      OPENAI_API_KEY with a small amount of billing enabled. Most reliable
+      option for deployment.
+    - "google": Google's Gemini embeddings via AI Studio (text-embedding-004).
+      Free tier, no credit card required. Requires a free GOOGLE_API_KEY
+      from https://aistudio.google.com/apikey
+    - "huggingface_api": HuggingFace's hosted Inference API. NOTE: as of
+      2026 the old serverless api-inference.huggingface.co endpoint has
+      been retired in favor of a new router-based "Inference Providers"
+      system, so this path may not work without further updates -- kept
+      here for reference/future fixing, not recommended currently.
     - "huggingface" (default): runs the model locally via sentence-transformers.
       No API key needed, fully offline, but requires torch to be installed
       and enough RAM to load it -- fine for local development, often too
@@ -125,6 +135,19 @@ def get_embeddings():
             )
         return OpenAIEmbeddings(
             model=settings.openai_embedding_model, api_key=settings.openai_api_key
+        )
+
+    if settings.embedding_provider == "google":
+        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+        if not settings.google_api_key:
+            raise RuntimeError(
+                "GOOGLE_API_KEY is not set but EMBEDDING_PROVIDER=google. "
+                "Get a free key at https://aistudio.google.com/apikey"
+            )
+        return GoogleGenerativeAIEmbeddings(
+            model=settings.google_embedding_model,
+            google_api_key=settings.google_api_key,
         )
 
     if settings.embedding_provider == "huggingface_api":
