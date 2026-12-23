@@ -71,6 +71,37 @@ class EvaluationMetric(BaseModel):
     threshold: float
     passed: bool
     reason: Optional[str] = None
+    status: Literal["ok", "error"] = "ok"
+
+
+class EvaluationComparison(BaseModel):
+    initial_faithfulness: Optional[float] = None
+    final_faithfulness: Optional[float] = None
+    faithfulness_delta: Optional[float] = None
+    initial_answer_relevancy: float
+    final_answer_relevancy: float
+    answer_relevancy_delta: float
+
+
+class EvaluationRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    answer: str = Field(..., min_length=1)
+    retrieval_context: list[str] = Field(default_factory=list)
+    expected_output: Optional[str] = None
+    initial_answer: Optional[str] = None
+    crag_trace: Optional[dict[str, Any]] = None
+    self_rag_trace: Optional[dict[str, Any]] = None
+    include_custom_metrics: bool = False
+    threshold: Optional[float] = None
+
+
+class BatchEvaluationRequest(BaseModel):
+    dataset_path: Optional[str] = None
+    categories: Optional[list[str]] = None
+    limit: Optional[int] = Field(default=None, ge=1)
+    include_custom_metrics: bool = False
+    save_report: bool = True
+    max_workers: Optional[int] = Field(default=None, ge=1, le=8)
 
 
 class EvaluationResponse(BaseModel):
@@ -78,6 +109,8 @@ class EvaluationResponse(BaseModel):
     answer: str
     metrics: list[EvaluationMetric]
     overall_passed: bool
+    status: Literal["ok", "error"] = "ok"
+    comparison: Optional[EvaluationComparison] = None
 
 
 # ---------------------------------------------------------------------------
@@ -91,10 +124,12 @@ class GraphState(BaseModel):
     query: str
     original_query: str = ""
     chat_history: list[dict[str, str]] = Field(default_factory=list)
+    initial_documents: list[dict[str, Any]] = Field(default_factory=list)
     documents: list[dict[str, Any]] = Field(default_factory=list)
     grade: Optional[Literal["yes", "no"]] = None
     web_search_used: bool = False
     rewritten_query: Optional[str] = None
+    initial_answer: str = ""
     answer: str = ""
     groundedness: Optional[Literal["yes", "no"]] = None
     answer_quality: Optional[Literal["yes", "no"]] = None

@@ -23,3 +23,5 @@ backend/conversations.db
 .DS_Store
 Thumbs.db
 backend/faiss_index.bak*
+
+backend/evaluation/reports/

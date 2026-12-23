@@ -25,9 +25,10 @@ from fastapi.responses import StreamingResponse
 from config import get_llm, get_settings, is_valid_api_key
 from graph import run_graph, run_graph_stream
 from models import (
+    BatchEvaluationRequest,
     ChatRequest,
     ChatResponse,
-    EvaluationMetric,
+    EvaluationRequest,
     EvaluationResponse,
     GraphStep,
     IngestResponse,
@@ -413,15 +414,18 @@ def _extract_pdf_text(raw_bytes: bytes) -> str:
 
 
 @app.get("/api/evaluate", response_model=EvaluationResponse)
-def evaluate(query: str | None = None, answer: str | None = None):
+def evaluate(
+    query: str | None = None,
+    answer: str | None = None,
+    expected_output: str | None = None,
+):
     """
-    Runs DeepEval metrics (Faithfulness, Answer Relevancy, Context Precision)
-    against either the supplied query/answer or the most recent /api/chat
-    exchange.
+    Runs DeepEval metrics against either the supplied query/answer or the
+    most recent /api/chat exchange (without fabricating ground truth).
     """
     eval_query = query or _last_exchange.get("query")
     eval_answer = answer or _last_exchange.get("answer")
-    context = _last_exchange.get("context", [])
+    context = _last_exchange.get("context", []) if not (query and answer) else []
 
     if not eval_query or not eval_answer:
         raise HTTPException(
@@ -433,61 +437,65 @@ def evaluate(query: str | None = None, answer: str | None = None):
         )
 
     try:
-        from deepeval.metrics import (
-            AnswerRelevancyMetric,
-            ContextualPrecisionMetric,
-            FaithfulnessMetric,
+        from evaluation.evaluator import evaluate_single
+
+        result = evaluate_single(
+            query=eval_query,
+            answer=eval_answer,
+            retrieval_context=context,
+            expected_output=expected_output,
         )
-        from deepeval.test_case import LLMTestCase
-    except ImportError as exc:  # pragma: no cover
-        raise HTTPException(
-            status_code=500,
-            detail=f"DeepEval is not installed correctly: {exc}",
-        ) from exc
+        return EvaluationResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    test_case = LLMTestCase(
-        input=eval_query,
-        actual_output=eval_answer,
-        retrieval_context=context or [eval_answer],
-        expected_output=eval_answer,  # no ground truth available in this demo
-    )
 
-    metric_defs = [
-        FaithfulnessMetric(threshold=0.5),
-        AnswerRelevancyMetric(threshold=0.5),
-        ContextualPrecisionMetric(threshold=0.5),
-    ]
+@app.post("/api/evaluate", response_model=EvaluationResponse)
+def evaluate_post(request: EvaluationRequest):
+    """Run DeepEval metrics on explicit evaluation inputs."""
+    try:
+        from evaluation.evaluator import evaluate_single
 
-    results: list[EvaluationMetric] = []
-    for metric in metric_defs:
-        try:
-            metric.measure(test_case)
-            results.append(
-                EvaluationMetric(
-                    name=metric.__class__.__name__,
-                    score=float(metric.score or 0.0),
-                    threshold=metric.threshold,
-                    passed=bool(metric.success),
-                    reason=getattr(metric, "reason", None),
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            results.append(
-                EvaluationMetric(
-                    name=metric.__class__.__name__,
-                    score=0.0,
-                    threshold=metric.threshold,
-                    passed=False,
-                    reason=f"Metric failed to run: {exc}",
-                )
-            )
+        result = evaluate_single(
+            query=request.query,
+            answer=request.answer,
+            retrieval_context=request.retrieval_context,
+            expected_output=request.expected_output,
+            initial_answer=request.initial_answer,
+            crag_trace=request.crag_trace,
+            self_rag_trace=request.self_rag_trace,
+            include_custom_metrics=request.include_custom_metrics,
+            threshold=request.threshold,
+        )
+        return EvaluationResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return EvaluationResponse(
-        query=eval_query,
-        answer=eval_answer,
-        metrics=results,
-        overall_passed=all(m.passed for m in results),
-    )
+
+@app.post("/api/evaluate/batch")
+def evaluate_batch_endpoint(request: BatchEvaluationRequest):
+    """Run DeepEval batch evaluation against the JSONL dataset."""
+    try:
+        from evaluation.evaluator import evaluate_batch
+
+        return evaluate_batch(
+            dataset_path=request.dataset_path,
+            categories=request.categories,
+            limit=request.limit,
+            include_custom_metrics=request.include_custom_metrics,
+            save_report=request.save_report,
+            max_workers=request.max_workers,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 if __name__ == "__main__":

@@ -88,6 +88,8 @@ def retrieve_node(state: GraphState) -> GraphState:
             retrieval_query = f"{last_user} {state.query}".strip()
 
     docs = vector_store_manager.retrieve(retrieval_query)
+    if not state.initial_documents:
+        state.initial_documents = list(docs)
     state.documents = docs
     state.steps.append(
         GraphStep(
@@ -367,6 +369,8 @@ def generate_answer_node(state: GraphState) -> GraphState:
     messages = _build_generation_messages(state)
     response = llm.invoke(messages)
     state.answer = response.content.strip()
+    if not state.initial_answer:
+        state.initial_answer = state.answer
 
     state.steps.append(
         GraphStep(
@@ -394,6 +398,8 @@ def stream_generate_answer(state: GraphState):
             parts.append(token)
             yield token
     state.answer = "".join(parts).strip()
+    if not state.initial_answer:
+        state.initial_answer = state.answer
     state.steps.append(
         GraphStep(
             node="generate_answer",
