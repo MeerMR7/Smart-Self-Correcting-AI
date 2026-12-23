@@ -12,6 +12,7 @@ backend/.env
 node_modules/
 .next/
 .env.local
+*.tsbuildinfo
 
 # Data / generated
 backend/faiss_index/

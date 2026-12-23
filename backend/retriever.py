@@ -9,6 +9,8 @@ nodes.py can share a single loaded index in memory.
 from __future__ import annotations
 
 import os
+import threading
+import warnings
 from typing import Optional
 
 # Defer importing the text splitter until instance initialization to avoid
@@ -52,6 +54,7 @@ class VectorStoreManager:
 
     def __init__(self) -> None:
         self._store: Optional[FAISS] = None
+        self._lock = threading.RLock()
         self._settings = get_settings()
         from langchain_text_splitters import RecursiveCharacterTextSplitter
 
@@ -93,38 +96,50 @@ class VectorStoreManager:
 
     # ------------------------------------------------------------------
     def retrieve(self, query: str, k: Optional[int] = None) -> list[dict]:
-        store = self._load_or_init()
         k = k or self._settings.retriever_top_k
-        results = store.similarity_search_with_relevance_scores(query, k=k)
+        with self._lock:
+            store = self._load_or_init()
+            # Fetch extra candidates so soft-filtering doesn't starve results
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="Relevance scores must be between 0 and 1",
+                    category=UserWarning,
+                )
+                results = store.similarity_search_with_relevance_scores(query, k=k * 2)
         docs = []
         for doc, score in results:
-                # Soft filter: exclude any persisted chunk that mentions ChatGPT
-                content = doc.page_content or ""
-                if "chatgpt" in content.lower():
-                    # skip this chunk to avoid surfacing references to ChatGPT
-                    continue
-                docs.append(
-                    {
-                        "content": content,
-                        "source": doc.metadata.get("source", "unknown"),
-                        "score": float(score),
-                        "origin": "vectorstore",
-                    }
-                )
+            # Soft filter: exclude any persisted chunk that mentions ChatGPT
+            content = doc.page_content or ""
+            if "chatgpt" in content.lower():
+                # skip this chunk to avoid surfacing references to ChatGPT
+                continue
+            clamped_score = max(0.0, min(1.0, float(score)))
+            docs.append(
+                {
+                    "content": content,
+                    "source": doc.metadata.get("source", "unknown"),
+                    "score": clamped_score,
+                    "origin": "vectorstore",
+                }
+            )
+            if len(docs) >= k:
+                break
         return docs
 
     # ------------------------------------------------------------------
     def ingest_text(self, text: str, source_name: str) -> tuple[int, int]:
-        store = self._load_or_init()
         chunks = self._splitter.split_text(text)
         from langchain_core.documents import Document
 
         docs = [Document(page_content=chunk, metadata={"source": source_name}) for chunk in chunks]
-        if docs:
-            store.add_documents(docs)
-            store.save_local(self._index_path())
+        with self._lock:
+            store = self._load_or_init()
+            if docs:
+                store.add_documents(docs)
+                store.save_local(self._index_path())
 
-        total_vectors = store.index.ntotal if store.index is not None else 0
+            total_vectors = store.index.ntotal if store.index is not None else 0
         return len(docs), total_vectors
 
     # ------------------------------------------------------------------
@@ -133,12 +148,30 @@ class VectorStoreManager:
         so future queries benefit from it too."""
         if not web_docs:
             return
-        store = self._load_or_init()
         from langchain_core.documents import Document
 
-        docs = [Document(page_content=d["content"], metadata={"source": d.get("source", "web")}) for d in web_docs]
-        store.add_documents(docs)
-        store.save_local(self._index_path())
+        with self._lock:
+            store = self._load_or_init()
+            existing_sources = set()
+            doc_dict = getattr(getattr(store, "docstore", None), "_dict", None)
+            if isinstance(doc_dict, dict):
+                existing_sources = {
+                    (d.metadata or {}).get("source")
+                    for d in doc_dict.values()
+                    if hasattr(d, "metadata")
+                }
+
+            docs = [
+                Document(
+                    page_content=d["content"],
+                    metadata={"source": d.get("source", "web")},
+                )
+                for d in web_docs
+                if d.get("source", "web") not in existing_sources
+            ]
+            if docs:
+                store.add_documents(docs)
+                store.save_local(self._index_path())
 
 
 vector_store_manager = VectorStoreManager()

@@ -23,4 +23,4 @@ echo ""
 echo "Starting backend at http://localhost:8000  (docs at /docs)"
 echo "Press CTRL+C to stop."
 echo ""
-uvicorn main:app --reload --port 8000
+uvicorn main:app --reload --host 0.0.0.0 --port 8000

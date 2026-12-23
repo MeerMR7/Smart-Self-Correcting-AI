@@ -54,13 +54,18 @@ class Settings(BaseModel):
     # --- Tavily -----------------------------------------------------------
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
 
+    # --- HuggingFace remote inference (optional) ----------------------------
+    hf_api_token: str = os.getenv("HF_API_TOKEN", "")
+
     # --- FAISS --------------------------------------------------------------
     faiss_index_dir: str = os.getenv("FAISS_INDEX_DIR", "./faiss_index")
 
     # --- Pipeline tuning ----------------------------------------------------
     relevance_threshold: float = float(os.getenv("RELEVANCE_THRESHOLD", "0.5"))
+    fast_grade_threshold: float = float(os.getenv("FAST_GRADE_THRESHOLD", "0.52"))
     max_self_rag_retries: int = int(os.getenv("MAX_SELF_RAG_RETRIES", "2"))
     retriever_top_k: int = int(os.getenv("RETRIEVER_TOP_K", "4"))
+    tavily_search_depth: str = os.getenv("TAVILY_SEARCH_DEPTH", "basic")
 
     # --- CORS -----------------------------------------------------------
     frontend_origin: str = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
@@ -71,6 +76,25 @@ def get_settings() -> Settings:
     return Settings()
 
 
+_PLACEHOLDER_PREFIXES = (
+    "gsk_your_",
+    "sk-your_",
+    "tvly_your_",
+    "your_",
+)
+
+
+def is_valid_api_key(value: str | None) -> bool:
+    """Return True if an API key is non-empty and not an unedited template placeholder."""
+    if not value:
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return not any(cleaned.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES)
+
+
+@lru_cache(maxsize=8)
 def get_llm(temperature: float = 0.0):
     """
     Returns a chat model instance based on LLM_PROVIDER.
@@ -81,8 +105,8 @@ def get_llm(temperature: float = 0.0):
     if settings.llm_provider == "openai":
         from langchain_openai import ChatOpenAI
 
-        if not settings.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is not set but LLM_PROVIDER=openai")
+        if not is_valid_api_key(settings.openai_api_key):
+            raise RuntimeError("OPENAI_API_KEY is not configured (or is still a placeholder) for LLM_PROVIDER=openai")
 
         return ChatOpenAI(
             model=settings.openai_model,
@@ -93,8 +117,8 @@ def get_llm(temperature: float = 0.0):
     # default -> groq
     from langchain_groq import ChatGroq
 
-    if not settings.groq_api_key:
-        raise RuntimeError("GROQ_API_KEY is not set but LLM_PROVIDER=groq (default)")
+    if not is_valid_api_key(settings.groq_api_key):
+        raise RuntimeError("GROQ_API_KEY is not configured (or is still a placeholder) for LLM_PROVIDER=groq")
 
     return ChatGroq(
         model=settings.groq_model,
@@ -129,9 +153,9 @@ def get_embeddings():
     if settings.embedding_provider == "openai":
         from langchain_openai import OpenAIEmbeddings
 
-        if not settings.openai_api_key:
+        if not is_valid_api_key(settings.openai_api_key):
             raise RuntimeError(
-                "OPENAI_API_KEY is not set but EMBEDDING_PROVIDER=openai"
+                "OPENAI_API_KEY is not configured (or is still a placeholder) for EMBEDDING_PROVIDER=openai"
             )
         return OpenAIEmbeddings(
             model=settings.openai_embedding_model, api_key=settings.openai_api_key

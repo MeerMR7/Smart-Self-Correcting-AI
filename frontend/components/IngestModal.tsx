@@ -26,6 +26,7 @@ export default function IngestModal({
     setText("");
     setSourceName("");
     setFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
     setStatus("idle");
     setMessage(null);
   };
@@ -45,14 +46,16 @@ export default function IngestModal({
     setMessage(null);
     try {
       const result = file
-        ? await ingestFile(file)
+        ? await ingestFile(file, sourceName)
         : await ingestText(text, sourceName || "manual-input");
       setStatus("success");
       setMessage(
         `Ingested ${result.chunks_added} chunk(s) from "${result.source_name}". Index now has ${result.total_vectors} vectors.`
       );
       setText("");
+      setSourceName("");
       setFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = "";
     } catch (err) {
       setStatus("error");
       setMessage(err instanceof Error ? err.message : "Ingestion failed.");

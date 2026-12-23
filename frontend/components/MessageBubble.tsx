@@ -23,8 +23,8 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
 
   return (
     <div className="flex justify-start animate-slideIn">
-      <div className="max-w-[85%] w-full">
-        <div className="rounded-2xl rounded-tl-sm border border-base-700 bg-base-850 px-4 py-3">
+      <div className="w-full max-w-[85%] min-w-0">
+        <div className="rounded-2xl rounded-tl-sm border border-base-700 bg-base-850 px-4 py-3 break-words">
           {message.pending ? (
             <div className="flex items-center gap-2 text-base-500 text-sm">
               <span className="h-1.5 w-1.5 rounded-full bg-signal animate-pulseDot" />

@@ -14,35 +14,80 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 
-from config import get_llm, get_settings
+from config import get_llm, get_settings, is_valid_api_key
 from models import GraphState, GraphStep, SourceDocument
 
 
-def _extract_json(text: str) -> dict:
+def _extract_json(text: object) -> dict:
     """Best-effort extraction of a JSON object from an LLM response, since
     models occasionally wrap JSON in prose or markdown fences."""
+    if not isinstance(text, str):
+        text = str(text or "")
     text = text.strip()
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     if fence_match:
-        text = fence_match.group(1)
-    else:
-        brace_match = re.search(r"\{.*\}", text, re.DOTALL)
-        if brace_match:
-            text = brace_match.group(0)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return {}
+        candidate = fence_match.group(1)
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(text[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return {}
+
+
+def _normalize_yes_no(value: object, default: str = "no") -> str:
+    """Normalize an LLM yes/no verdict to literal 'yes' or 'no'."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ("yes", "true"):
+            return "yes"
+        if cleaned in ("no", "false"):
+            return "no"
+    return default
 
 
 # ---------------------------------------------------------------------------
 # 1. Retrieval node
 # ---------------------------------------------------------------------------
+def _format_history(chat_history: list[dict[str, str]], max_turns: int = 6) -> str:
+    if not chat_history:
+        return ""
+    recent = chat_history[-max_turns:]
+    lines = []
+    for msg in recent:
+        role = "User" if msg.get("role") == "user" else "Assistant"
+        content = (msg.get("content") or "").strip()
+        if content:
+            lines.append(f"{role}: {content[:400]}")
+    return "\n".join(lines)
+
+
 def retrieve_node(state: GraphState) -> GraphState:
     from retriever import vector_store_manager
 
-    docs = vector_store_manager.retrieve(state.query)
+    retrieval_query = state.query
+    if state.chat_history:
+        last_user = next(
+            (m.get("content", "") for m in reversed(state.chat_history) if m.get("role") == "user"),
+            "",
+        )
+        if last_user and len(state.query.split()) <= 12:
+            retrieval_query = f"{last_user} {state.query}".strip()
+
+    docs = vector_store_manager.retrieve(retrieval_query)
     state.documents = docs
     state.steps.append(
         GraphStep(
@@ -71,8 +116,6 @@ Respond ONLY with a JSON object of the form:
 def grade_documents_node(state: GraphState) -> GraphState:
     from langchain_core.messages import HumanMessage, SystemMessage
 
-    llm = get_llm(temperature=0.0)
-
     if not state.documents:
         state.grade = "no"
         state.steps.append(
@@ -85,29 +128,46 @@ def grade_documents_node(state: GraphState) -> GraphState:
         )
         return state
 
-    context_block = "\n\n".join(
-        f"[{i+1}] {d['content']}" for i, d in enumerate(state.documents)
-    )
+    top_score = max((d.get("score") or 0.0) for d in state.documents)
     avg_score = sum(d.get("score") or 0 for d in state.documents) / len(
         state.documents
     )
+    settings = get_settings()
+    if top_score >= settings.fast_grade_threshold:
+        state.grade = "yes"
+        state.steps.append(
+            GraphStep(
+                node="grade_documents",
+                label="Grading document relevance",
+                status="done",
+                detail=f"Fast-path grade=yes (top_score={top_score:.2f} >= {settings.fast_grade_threshold:.2f}).",
+            )
+        )
+        return state
 
+    llm = get_llm(temperature=0.0)
+    context_block = "\n\n".join(
+        f"[{i+1}] {d['content']}" for i, d in enumerate(state.documents)
+    )
+
+    history_block = _format_history(state.chat_history)
+    history_section = f"Conversation history:\n{history_block}\n\n" if history_block else ""
     messages = [
         SystemMessage(content=GRADE_SYSTEM_PROMPT),
         HumanMessage(
-            content=f"Question: {state.query}\n\nRetrieved chunks:\n{context_block}"
+            content=f"{history_section}Question: {state.query}\n\nRetrieved chunks:\n{context_block}"
         ),
     ]
     response = llm.invoke(messages)
     parsed = _extract_json(response.content)
-    llm_grade = parsed.get("grade", "no")
+    llm_grade = _normalize_yes_no(parsed.get("grade"), default="no")
     reason = parsed.get("reason", "")
 
     # Trust the LLM's semantic judgment — it has actually read the document
     # content, which is a more reliable relevance signal than the raw
     # similarity/distance score. avg_score is still surfaced in the trace
     # below for visibility, but no longer silently overrides the verdict.
-    final_grade = llm_grade if llm_grade in ("yes", "no") else "no"
+    final_grade = llm_grade
 
     state.grade = final_grade  # type: ignore[assignment]
     state.steps.append(
@@ -126,7 +186,9 @@ def grade_documents_node(state: GraphState) -> GraphState:
 # ---------------------------------------------------------------------------
 REWRITE_SYSTEM_PROMPT = """You rewrite user questions into concise, \
 keyword-rich web search queries that will surface the most relevant, \
-up-to-date results. Respond with ONLY the rewritten query, no quotes, \
+up-to-date results. If conversation history is provided, resolve any \
+pronouns or follow-up references (like "it", "they", "that") using the \
+conversation history. Respond with ONLY the rewritten query, no quotes, \
 no explanation."""
 
 
@@ -134,9 +196,15 @@ def rewrite_query_node(state: GraphState) -> GraphState:
     from langchain_core.messages import HumanMessage, SystemMessage
 
     llm = get_llm(temperature=0.2)
+    history_block = _format_history(state.chat_history)
+    prompt = (
+        f"Conversation history:\n{history_block}\n\nFollow-up question: {state.query}"
+        if history_block
+        else state.query
+    )
     messages = [
         SystemMessage(content=REWRITE_SYSTEM_PROMPT),
-        HumanMessage(content=state.query),
+        HumanMessage(content=prompt),
     ]
     response = llm.invoke(messages)
     rewritten = response.content.strip().strip('"')
@@ -159,7 +227,8 @@ def web_search_node(state: GraphState) -> GraphState:
     settings = get_settings()
     query = state.rewritten_query or state.query
 
-    if not settings.tavily_api_key:
+    if not is_valid_api_key(settings.tavily_api_key):
+        state.documents = []
         state.steps.append(
             GraphStep(
                 node="web_search",
@@ -176,8 +245,13 @@ def web_search_node(state: GraphState) -> GraphState:
 
     client = TavilyClient(api_key=settings.tavily_api_key)
     try:
-        results = client.search(query=query, max_results=4, search_depth="advanced")
+        results = client.search(
+            query=query,
+            max_results=3,
+            search_depth=settings.tavily_search_depth,
+        )
     except Exception as exc:  # noqa: BLE001
+        state.documents = []
         state.steps.append(
             GraphStep(
                 node="web_search",
@@ -199,17 +273,21 @@ def web_search_node(state: GraphState) -> GraphState:
         if r.get("content")
     ]
 
-    # Append fresh web context to the existing document set.
-    state.documents = state.documents + web_docs
-    state.web_search_used = True
-    state.grade = "yes"  # context has now been refreshed/augmented
+    # Replace irrelevant local chunks with fresh web context.
+    state.documents = web_docs
+    state.web_search_used = bool(web_docs)
+    state.grade = "yes" if web_docs else "no"  # context has now been refreshed/augmented
 
     state.steps.append(
         GraphStep(
             node="web_search",
             label="Tavily web search fallback",
-            status="done",
-            detail=f"Fetched {len(web_docs)} web result(s), appended to context.",
+            status="done" if web_docs else "warning",
+            detail=(
+                f"Fetched {len(web_docs)} web result(s), replaced irrelevant context."
+                if web_docs
+                else "Tavily returned no usable results."
+            ),
         )
     )
 
@@ -250,12 +328,15 @@ IMPROVE_SYSTEM_PROMPT = (
 )
 
 
-def generate_answer_node(state: GraphState) -> GraphState:
+def _build_generation_messages(state: GraphState):
     from langchain_core.messages import HumanMessage, SystemMessage
 
-    llm = get_llm(temperature=0.1)
-    context_block = "\n\n".join(
-        f"[Source: {d['source']}]\n{d['content']}" for d in state.documents
+    context_block = (
+        "\n\n".join(
+            f"[Source: {d['source']}]\n{d['content']}" for d in state.documents
+        )
+        if state.documents
+        else "(No relevant context available.)"
     )
 
     system_prompt = (
@@ -264,16 +345,26 @@ def generate_answer_node(state: GraphState) -> GraphState:
     prior_answer_note = (
         f"\n\nPrevious (rejected) answer:\n{state.answer}" if state.retry_count > 0 else ""
     )
+    history_block = _format_history(state.chat_history)
+    history_section = (
+        f"Conversation history:\n{history_block}\n\n" if history_block else ""
+    )
 
-    messages = [
+    return [
         SystemMessage(content=system_prompt),
         HumanMessage(
             content=(
+                f"{history_section}"
                 f"Context:\n{context_block}\n\n"
                 f"Question: {state.query}{prior_answer_note}"
             )
         ),
     ]
+
+
+def generate_answer_node(state: GraphState) -> GraphState:
+    llm = get_llm(temperature=0.1)
+    messages = _build_generation_messages(state)
     response = llm.invoke(messages)
     state.answer = response.content.strip()
 
@@ -290,6 +381,31 @@ def generate_answer_node(state: GraphState) -> GraphState:
         )
     )
     return state
+
+
+def stream_generate_answer(state: GraphState):
+    """Yield answer text chunks from the LLM and finalize state.answer."""
+    llm = get_llm(temperature=0.1)
+    messages = _build_generation_messages(state)
+    parts: list[str] = []
+    for chunk in llm.stream(messages):
+        token = getattr(chunk, "content", "")
+        if isinstance(token, str) and token:
+            parts.append(token)
+            yield token
+    state.answer = "".join(parts).strip()
+    state.steps.append(
+        GraphStep(
+            node="generate_answer",
+            label=(
+                "Regenerating answer (Self-RAG retry)"
+                if state.retry_count > 0
+                else "Generating candidate answer"
+            ),
+            status="done",
+            detail=f"{len(state.answer)} chars generated.",
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +431,7 @@ def check_groundedness_node(state: GraphState) -> GraphState:
     ]
     response = llm.invoke(messages)
     parsed = _extract_json(response.content)
-    grounded = parsed.get("grounded", "yes")
+    grounded = _normalize_yes_no(parsed.get("grounded"), default="yes")
     reason = parsed.get("reason", "")
 
     state.groundedness = grounded  # type: ignore[assignment]
@@ -345,13 +461,15 @@ def check_answer_quality_node(state: GraphState) -> GraphState:
     from langchain_core.messages import HumanMessage, SystemMessage
 
     llm = get_llm(temperature=0.0)
+    history_block = _format_history(state.chat_history)
+    history_section = f"Conversation history:\n{history_block}\n\n" if history_block else ""
     messages = [
         SystemMessage(content=QUALITY_PROMPT),
-        HumanMessage(content=f"Question: {state.query}\n\nAnswer:\n{state.answer}"),
+        HumanMessage(content=f"{history_section}Question: {state.query}\n\nAnswer:\n{state.answer}"),
     ]
     response = llm.invoke(messages)
     parsed = _extract_json(response.content)
-    quality = parsed.get("quality", "yes")
+    quality = _normalize_yes_no(parsed.get("quality"), default="yes")
     reason = parsed.get("reason", "")
 
     state.answer_quality = quality  # type: ignore[assignment]
@@ -363,6 +481,50 @@ def check_answer_quality_node(state: GraphState) -> GraphState:
             detail=reason or f"quality={quality}",
         )
     )
+    return state
+
+
+def run_parallel_reflection(state: GraphState) -> GraphState:
+    """Run groundedness and answer-quality checks concurrently to halve reflection latency.
+    Failures in reflection checks degrade gracefully to warnings instead of discarding
+    an already-generated answer."""
+    grounded_state = state.model_copy(deep=True)
+    quality_state = state.model_copy(deep=True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ground = pool.submit(check_groundedness_node, grounded_state)
+        f_qual = pool.submit(check_answer_quality_node, quality_state)
+
+        try:
+            g_res = f_ground.result()
+            state.groundedness = g_res.groundedness
+            state.steps.append(g_res.steps[-1])
+        except Exception as exc:  # noqa: BLE001
+            state.groundedness = "yes"
+            state.steps.append(
+                GraphStep(
+                    node="check_groundedness",
+                    label="Self-RAG: checking groundedness (hallucination check)",
+                    status="warning",
+                    detail=f"Groundedness check skipped due to error: {exc}",
+                )
+            )
+
+        try:
+            q_res = f_qual.result()
+            state.answer_quality = q_res.answer_quality
+            state.steps.append(q_res.steps[-1])
+        except Exception as exc:  # noqa: BLE001
+            state.answer_quality = "yes"
+            state.steps.append(
+                GraphStep(
+                    node="check_answer_quality",
+                    label="Self-RAG: checking answer quality & relevance",
+                    status="warning",
+                    detail=f"Quality check skipped due to error: {exc}",
+                )
+            )
+
     return state
 
 

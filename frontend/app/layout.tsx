@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Smart Self -Correcting AI (CRAG & Self-RAG)",
+  title: "Smart Self-Correcting AI (CRAG & Self-RAG)",
   description:
     "A self-correcting AI question-answering system combining Corrective RAG and Self-RAG over LangGraph.",
 };

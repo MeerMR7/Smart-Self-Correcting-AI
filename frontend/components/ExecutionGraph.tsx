@@ -33,7 +33,7 @@ export default function ExecutionGraph({
   return (
     <aside
       className={clsx(
-        "fixed inset-y-0 right-0 z-40 w-full max-w-sm border-l border-base-700 bg-base-900/98 backdrop-blur-sm transition-transform duration-300 ease-out",
+        "fixed inset-y-0 right-0 z-40 w-full max-w-sm border-l border-base-700 bg-base-900/[0.98] backdrop-blur-sm transition-transform duration-300 ease-out lg:translate-x-0",
         open ? "translate-x-0" : "translate-x-full"
       )}
     >

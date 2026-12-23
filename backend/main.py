@@ -13,13 +13,17 @@ FastAPI application entrypoint. Exposes:
 from __future__ import annotations
 
 import io
+import json
 import re
+import threading
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Body
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
-from config import get_settings
-from graph import run_graph
+from config import get_llm, get_settings, is_valid_api_key
+from graph import run_graph, run_graph_stream
 from models import (
     ChatRequest,
     ChatResponse,
@@ -33,6 +37,9 @@ from retriever import vector_store_manager
 from storage import (
     init_db,
     create_conversation,
+    conversation_exists,
+    get_conversation_title,
+    update_conversation_title,
     list_conversations,
     get_messages,
     delete_conversation,
@@ -49,22 +56,56 @@ _GREETING_RESPONSE = (
     "I'll retrieve context, grade its relevance, fall back to web search if "
     "needed, and run a Self-RAG reflection pass before answering."
 )
+def _warmup_models() -> None:
+    """Preload FAISS + embeddings and LLM client in the background on startup."""
+    try:
+        vector_store_manager._load_or_init()
+    except Exception:
+        pass
+    try:
+        get_llm(temperature=0.0)
+        get_llm(temperature=0.1)
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_warmup_models, daemon=True).start()
+    yield
+
+
 app = FastAPI(
     title="Smart Self-Correcting AI QA System",
     description="Corrective RAG (CRAG) + Self-RAG over LangGraph, FAISS, and Groq/OpenAI.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # initialize sqlite storage
 init_db()
 
+_configured_origins = [
+    origin.strip().rstrip("/")
+    for origin in settings.frontend_origin.split(",")
+    if origin.strip()
+]
+_allowed_origins = list(
+    dict.fromkeys(
+        [
+            *_configured_origins,
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+            "https://smart-self-correcting-ai.vercel.app",
+        ]
+    )
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        settings.frontend_origin,
-        "http://localhost:3000",
-        "https://smart-self-correcting-ai.vercel.app",
-    ],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -77,18 +118,46 @@ _last_exchange: dict = {}
 
 @app.get("/api/health")
 def health():
+    llm_key = (
+        settings.openai_api_key
+        if settings.llm_provider == "openai"
+        else settings.groq_api_key
+    )
     return {
         "status": "ok",
         "llm_provider": settings.llm_provider,
+        "llm_configured": is_valid_api_key(llm_key),
         "embedding_provider": settings.embedding_provider,
-        "web_search_enabled": bool(settings.tavily_api_key),
+        "web_search_enabled": is_valid_api_key(settings.tavily_api_key),
     }
+
+
+def _load_history_and_auto_title(thread_id: str | None, query: str) -> list[dict[str, str]]:
+    """Fetch prior messages for follow-up context and auto-title 'New Chat' threads."""
+    if thread_id is None:
+        return []
+    try:
+        cid = int(thread_id)
+        msgs = get_messages(cid)
+        history = [{"role": m["role"], "content": m["content"]} for m in msgs[-6:]]
+        if not _GREETING_PATTERN.match(query):
+            current_title = get_conversation_title(cid)
+            if not current_title or current_title == "New Chat":
+                clean = " ".join(query.strip().split())
+                new_title = f"{clean[:45]}..." if len(clean) > 48 else clean
+                if new_title:
+                    update_conversation_title(cid, new_title)
+        return history
+    except Exception:
+        return []
 
 
 @app.post("/api/chat", response_model=ChatResponse)
 def chat(request: ChatRequest):
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Query must not be empty.")
+
+    chat_history = _load_history_and_auto_title(request.thread_id, request.query)
 
     # persist the user's message if a thread id was provided
     if request.thread_id is not None:
@@ -99,6 +168,11 @@ def chat(request: ChatRequest):
             pass
 
     if _GREETING_PATTERN.match(request.query):
+        if request.thread_id is not None:
+            try:
+                add_message(int(request.thread_id), "assistant", _GREETING_RESPONSE)
+            except Exception:
+                pass
         return ChatResponse(
             answer=_GREETING_RESPONSE,
             sources=[],
@@ -115,7 +189,7 @@ def chat(request: ChatRequest):
         )
 
     try:
-        final_state = run_graph(request.query)
+        final_state = run_graph(request.query, chat_history=chat_history)
     except RuntimeError as exc:
         # e.g. missing API key for the configured provider
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -147,6 +221,112 @@ def chat(request: ChatRequest):
     return response
 
 
+def _sse_line(event: str, payload: object) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+
+
+@app.post("/api/chat/stream")
+def chat_stream(request: ChatRequest):
+    if not request.query.strip():
+        raise HTTPException(status_code=400, detail="Query must not be empty.")
+
+    chat_history = _load_history_and_auto_title(request.thread_id, request.query)
+
+    if request.thread_id is not None:
+        try:
+            add_message(int(request.thread_id), "user", request.query)
+        except Exception:
+            pass
+
+    def event_generator():
+        if _GREETING_PATTERN.match(request.query):
+            if request.thread_id is not None:
+                try:
+                    add_message(int(request.thread_id), "assistant", _GREETING_RESPONSE)
+                except Exception:
+                    pass
+            step = GraphStep(
+                node="greeting",
+                label="Detected greeting — skipping full pipeline",
+                status="done",
+            )
+            yield _sse_line("step", step.model_dump())
+            yield _sse_line("token", {"token": _GREETING_RESPONSE})
+            yield _sse_line(
+                "done",
+                ChatResponse(
+                    answer=_GREETING_RESPONSE,
+                    sources=[],
+                    steps=[step],
+                    used_web_search=False,
+                    self_rag_retries=0,
+                    hallucination_flagged=False,
+                ).model_dump(),
+            )
+            return
+
+        final_state = None
+        persisted = False
+        try:
+            for evt in run_graph_stream(request.query, chat_history=chat_history):
+                if evt["event"] == "done":
+                    final_state = evt["data"]
+                else:
+                    yield _sse_line(evt["event"], evt["data"])
+
+            if final_state is None:
+                yield _sse_line("error", {"detail": "Pipeline did not produce a final state."})
+                return
+
+            hallucination_flagged = (
+                final_state.groundedness == "no" or final_state.answer_quality == "no"
+            )
+            response = ChatResponse(
+                answer=final_state.answer,
+                sources=to_source_documents(final_state),
+                steps=final_state.steps,
+                used_web_search=final_state.web_search_used,
+                self_rag_retries=final_state.retry_count,
+                hallucination_flagged=hallucination_flagged,
+            )
+
+            if request.thread_id is not None:
+                try:
+                    add_message(int(request.thread_id), "assistant", final_state.answer)
+                    persisted = True
+                except Exception:
+                    pass
+
+            _last_exchange["query"] = request.query
+            _last_exchange["answer"] = final_state.answer
+            _last_exchange["context"] = [d["content"] for d in final_state.documents]
+
+            yield _sse_line("done", response.model_dump())
+        except Exception as exc:
+            yield _sse_line("error", {"detail": str(exc)})
+        finally:
+            if (
+                not persisted
+                and request.thread_id is not None
+                and final_state is not None
+                and final_state.answer
+            ):
+                try:
+                    add_message(int(request.thread_id), "assistant", final_state.answer)
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/api/conversations")
 def create_conv(payload: dict | None = Body(default=None)):
     """Create a new conversation and return its id."""
@@ -167,6 +347,8 @@ def list_convs():
 
 @app.get("/api/conversations/{id}")
 def get_conv(id: int):
+    if not conversation_exists(id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
     msgs = get_messages(id)
     return {"id": id, "messages": msgs}
 
@@ -174,9 +356,11 @@ def get_conv(id: int):
 @app.delete("/api/conversations/{id}")
 def delete_conv(id: int):
     try:
-        delete_conversation(id)
+        deleted = delete_conversation(id)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
     return {"status": "ok"}
 
 
@@ -197,9 +381,15 @@ async def ingest(
     if file is not None:
         raw = await file.read()
         if file.filename and file.filename.lower().endswith(".pdf"):
-            content += _extract_pdf_text(raw)
+            try:
+                extracted = _extract_pdf_text(raw)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Failed to parse PDF file: {exc}"
+                ) from exc
         else:
-            content += raw.decode("utf-8", errors="ignore")
+            extracted = raw.decode("utf-8", errors="ignore")
+        content = f"{content}\n\n{extracted}" if content.strip() else extracted
 
     if not content.strip():
         raise HTTPException(status_code=400, detail="No extractable text content found.")

@@ -90,6 +90,7 @@ class GraphState(BaseModel):
 
     query: str
     original_query: str = ""
+    chat_history: list[dict[str, str]] = Field(default_factory=list)
     documents: list[dict[str, Any]] = Field(default_factory=list)
     grade: Optional[Literal["yes", "no"]] = None
     web_search_used: bool = False

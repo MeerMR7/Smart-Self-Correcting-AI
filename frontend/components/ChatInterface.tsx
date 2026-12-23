@@ -1,8 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Activity, UploadCloud, Radio, Sparkles, Trash2, Plus } from "lucide-react";
-import { fetchHealth, listConversations, createConversation, getConversation, deleteConversation, sendChatQueryWithThread } from "@/lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, Activity, UploadCloud, Radio, Sparkles, Trash2, Plus, RefreshCw, AlertTriangle, Menu, X } from "lucide-react";
+import {
+  API_BASE_URL,
+  fetchHealth,
+  listConversations,
+  createConversation,
+  getConversation,
+  deleteConversation,
+  streamChatQueryWithThread,
+} from "@/lib/api";
 import type { ChatMessage, GraphStep, Conversation, StoredMessage } from "@/lib/types";
 import MessageBubble from "./MessageBubble";
 import ExecutionGraph from "./ExecutionGraph";
@@ -15,6 +23,9 @@ const SUGGESTED_PROMPTS = [
 ];
 
 function makeId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
   return Math.random().toString(36).slice(2, 10);
 }
 
@@ -25,26 +36,51 @@ export default function ChatInterface() {
   const [input, setInput] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [liveSteps, setLiveSteps] = useState<GraphStep[]>([]);
-  const [traceOpen, setTraceOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [traceOpen, setTraceOpen] = useState(false);
   const [ingestOpen, setIngestOpen] = useState(false);
+  const [backendStatus, setBackendStatus] = useState<"checking" | "connected" | "disconnected">("checking");
+  const [backendError, setBackendError] = useState<string | null>(null);
   const [health, setHealth] = useState<{
     llm_provider: string;
+    llm_configured?: boolean;
     web_search_enabled: boolean;
   } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestTokenRef = useRef(0);
+
+  const checkConnection = useCallback(async () => {
+    setBackendStatus("checking");
+    try {
+      const h = await fetchHealth();
+      setHealth({
+        llm_provider: h.llm_provider,
+        llm_configured: h.llm_configured,
+        web_search_enabled: h.web_search_enabled,
+      });
+      setBackendStatus("connected");
+      setBackendError(null);
+      try {
+        const rows = await listConversations();
+        setConversations(rows);
+      } catch {
+        setConversations([]);
+      }
+    } catch (err) {
+      setHealth(null);
+      setBackendStatus("disconnected");
+      setBackendError(
+        err instanceof Error
+          ? err.message
+          : `Cannot reach backend at ${API_BASE_URL}.`
+      );
+    }
+  }, []);
 
   useEffect(() => {
-    fetchHealth()
-      .then((h) =>
-        setHealth({ llm_provider: h.llm_provider, web_search_enabled: h.web_search_enabled })
-      )
-      .catch(() => setHealth(null));
-
-    // load conversations
-    listConversations()
-      .then((rows) => setConversations(rows))
-      .catch(() => setConversations([]));
-  }, []);
+    checkConnection();
+  }, [checkConnection]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
@@ -52,6 +88,11 @@ export default function ChatInterface() {
 
   const runQuery = async (query: string) => {
     if (!query.trim() || isSending) return;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const myToken = ++requestTokenRef.current;
 
     const userMsg: ChatMessage = { id: makeId(), role: "user", content: query };
     const pendingMsg: ChatMessage = {
@@ -68,99 +109,232 @@ export default function ChatInterface() {
       { node: "retrieve", label: "Retrieving from FAISS vector store", status: "running" },
     ]);
 
+    let receivedTokens = false;
+
     try {
-      const result = await sendChatQueryWithThread(query, activeConversationId ?? undefined);
-      setLiveSteps(result.steps);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === pendingMsg.id
-            ? {
-                ...m,
-                pending: false,
-                content: result.answer,
-                sources: result.sources,
-                steps: result.steps,
-                usedWebSearch: result.used_web_search,
-                selfRagRetries: result.self_rag_retries,
-                hallucinationFlagged: result.hallucination_flagged,
+      let threadId = activeConversationId;
+      const cleanQuery = query.trim().replace(/\s+/g, " ");
+      const autoTitle = cleanQuery.length > 48 ? `${cleanQuery.slice(0, 45)}...` : cleanQuery;
+      const isGreeting = /^\s*(hi|hii|hey|heya|hello|helo|yo|sup|good morning|good afternoon|good evening|greetings)[\s!.,]*$/i.test(query);
+
+      if (threadId === null) {
+        try {
+          const title = (!isGreeting && autoTitle) || "New Chat";
+          const created = await createConversation(title);
+          if (requestTokenRef.current !== myToken) return;
+          threadId = created.id;
+          setActiveConversationId(created.id);
+          setConversations((prev) => [
+            { id: created.id, title, created_at: new Date().toISOString() },
+            ...prev,
+          ]);
+        } catch {
+          // Proceed statelessly if conversation creation fails
+        }
+      } else if (!isGreeting && autoTitle) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === threadId && (!c.title || c.title === "New Chat")
+              ? { ...c, title: autoTitle }
+              : c
+          )
+        );
+      }
+
+      await streamChatQueryWithThread(
+        query,
+        threadId ?? undefined,
+        {
+          onStep: (step) => {
+            if (requestTokenRef.current !== myToken) return;
+            setLiveSteps((prev) => {
+              if (prev.length === 1 && prev[0].node === "retrieve" && prev[0].status === "running") {
+                return [step];
               }
-            : m
-        )
+              return [...prev, step];
+            });
+          },
+          onSources: (sources) => {
+            if (requestTokenRef.current !== myToken) return;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === pendingMsg.id ? { ...m, sources } : m))
+            );
+          },
+          onToken: (token) => {
+            if (requestTokenRef.current !== myToken) return;
+            receivedTokens = true;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === pendingMsg.id
+                  ? { ...m, pending: false, content: m.content + token }
+                  : m
+              )
+            );
+          },
+          onRetry: () => {
+            if (requestTokenRef.current !== myToken) return;
+            receivedTokens = false;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === pendingMsg.id ? { ...m, pending: true, content: "" } : m
+              )
+            );
+          },
+          onDone: (result) => {
+            if (requestTokenRef.current !== myToken) return;
+            setBackendStatus("connected");
+            setBackendError(null);
+            setLiveSteps(result.steps);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === pendingMsg.id
+                  ? {
+                      ...m,
+                      pending: false,
+                      content: result.answer,
+                      sources: result.sources,
+                      steps: result.steps,
+                      usedWebSearch: result.used_web_search,
+                      selfRagRetries: result.self_rag_retries,
+                      hallucinationFlagged: result.hallucination_flagged,
+                    }
+                  : m
+              )
+            );
+          },
+        },
+        controller.signal
       );
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (requestTokenRef.current !== myToken) {
+        return;
+      }
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : "Something went wrong reaching the backend.";
       setMessages((prev) =>
         prev.map((m) =>
           m.id === pendingMsg.id
             ? {
                 ...m,
                 pending: false,
-                content:
-                  "⚠️ " +
-                  (err instanceof Error
-                    ? err.message
-                    : "Something went wrong reaching the backend."),
+                content: receivedTokens
+                  ? `${m.content}\n\n_⚠️ Stream interrupted: ${errMsg}_`
+                  : `⚠️ ${errMsg}`,
               }
             : m
         )
       );
       setLiveSteps((prev) => [
         ...prev,
-        { node: "error", label: "Pipeline failed", status: "error" },
+        { node: "error", label: "Pipeline failed", status: "error", detail: errMsg },
       ]);
     } finally {
-      setIsSending(false);
+      if (requestTokenRef.current === myToken) {
+        setIsSending(false);
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   };
 
   const handleNewChat = async () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    requestTokenRef.current += 1;
+    setIsSending(false);
     try {
       const res = await createConversation("New Chat");
       setConversations((prev) => [{ id: res.id, title: "New Chat", created_at: new Date().toISOString() }, ...prev]);
       setActiveConversationId(res.id);
       setMessages([]);
+      setLiveSteps([]);
+      setBackendError(null);
     } catch (err) {
-      console.error("failed to create conversation", err);
+      setBackendError(err instanceof Error ? err.message : "Failed to create conversation.");
     }
   };
 
   const handleSelectConversation = async (id: number) => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    const myToken = ++requestTokenRef.current;
+    setIsSending(false);
     setActiveConversationId(id);
+    setLiveSteps([]);
     try {
       const res = await getConversation(id);
+      if (requestTokenRef.current !== myToken) return;
       const mapped: ChatMessage[] = res.messages.map((m: StoredMessage) => ({
         id: String(m.id),
         role: m.role,
         content: m.content,
       }));
       setMessages(mapped);
+      setBackendError(null);
     } catch (err) {
-      console.error("failed to load conversation messages", err);
+      if (requestTokenRef.current !== myToken) return;
+      setBackendError(err instanceof Error ? err.message : "Failed to load conversation messages.");
       setMessages([]);
     }
   };
 
   const handleDeleteConversation = async (id: number) => {
+    if (activeConversationId === id) {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      requestTokenRef.current += 1;
+      setIsSending(false);
+    }
     try {
       await deleteConversation(id);
       setConversations((prev) => prev.filter((c) => c.id !== id));
       if (activeConversationId === id) {
         setActiveConversationId(null);
         setMessages([]);
+        setLiveSteps([]);
       }
+      setBackendError(null);
     } catch (err) {
-      console.error("failed to delete conversation", err);
+      setBackendError(err instanceof Error ? err.message : "Failed to delete conversation.");
     }
   };
 
   return (
-    <div className="flex h-screen w-full bg-base-950">
+    <div className="flex h-screen h-dvh w-full overflow-hidden bg-base-950">
+      {/* Mobile sidebar backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
       {/* Left sidebar */}
-      <aside className="hidden w-72 flex-col border-r border-base-700 bg-base-900 p-3 lg:flex">
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 flex-col border-r border-base-700 bg-base-900 p-3 transition-transform duration-200 lg:static lg:translate-x-0 ${
+          sidebarOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
         <div className="mb-3 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-base-100">Chats</h3>
-          <button onClick={handleNewChat} className="rounded-md p-1 hover:bg-base-800">
-            <Plus size={14} />
-          </button>
+          <div className="flex items-center gap-1">
+            <button onClick={handleNewChat} title="New chat" className="rounded-md p-1 hover:bg-base-800">
+              <Plus size={14} />
+            </button>
+            <button
+              onClick={() => setSidebarOpen(false)}
+              title="Close chats"
+              className="rounded-md p-1 text-base-500 hover:bg-base-800 hover:text-base-100 lg:hidden"
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
         <div className="flex-1 overflow-y-auto">
           {conversations.length === 0 && (
@@ -170,7 +344,10 @@ export default function ChatInterface() {
             {conversations.map((c) => (
               <li key={c.id} className="flex items-center justify-between">
                 <button
-                  onClick={() => handleSelectConversation(c.id)}
+                  onClick={() => {
+                    handleSelectConversation(c.id);
+                    setSidebarOpen(false);
+                  }}
                   className={`flex-1 truncate text-left rounded-md px-2 py-2 text-sm ${activeConversationId === c.id ? "bg-base-800 text-base-100" : "text-base-200 hover:bg-base-850"}`}
                 >
                   {c.title || `Chat ${c.id}`}
@@ -186,30 +363,49 @@ export default function ChatInterface() {
       {/* Main column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Header */}
-        <header className="flex items-center justify-between border-b border-base-700 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-signal/30 bg-signal/10">
+        <header className="flex items-center justify-between gap-2 border-b border-base-700 px-4 py-3 sm:px-6 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+            <button
+              onClick={() => setSidebarOpen(true)}
+              title="Open chats"
+              className="rounded-lg border border-base-700 p-1.5 text-base-200 hover:border-signal/40 hover:text-signal lg:hidden"
+            >
+              <Menu size={16} />
+            </button>
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-signal/30 bg-signal/10">
               <Sparkles size={16} className="text-signal" />
             </div>
-            <div>
-              <h1 className="text-sm font-semibold text-base-100">
-                Smart Self-Correcting AI (CRaG & Self-RAG)
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-semibold text-base-100">
+                Smart Self-Correcting AI (CRAG & Self-RAG)
               </h1>
-              <p className="font-mono text-[11px] text-base-500">
+              <p className="truncate font-mono text-[11px] text-base-500">
                 CRAG · Self-RAG · LangGraph
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {health && (
+            {backendStatus === "connected" && health ? (
               <span className="hidden items-center gap-1.5 rounded-full border border-base-700 px-2.5 py-1 font-mono text-[11px] text-base-500 sm:flex">
                 <Radio size={11} className="text-signal" />
                 {health.llm_provider}
+                {health.llm_configured === false && (
+                  <span className="text-amber"> · key missing</span>
+                )}
                 {health.web_search_enabled && (
                   <span className="text-base-600"> · web ✓</span>
                 )}
               </span>
+            ) : (
+              <button
+                onClick={checkConnection}
+                title="Retry backend connection"
+                className="hidden items-center gap-1.5 rounded-full border border-rose/30 bg-rose/10 px-2.5 py-1 font-mono text-[11px] text-rose hover:bg-rose/20 transition-colors sm:flex"
+              >
+                <RefreshCw size={11} className={backendStatus === "checking" ? "animate-spin" : ""} />
+                {backendStatus === "checking" ? "connecting…" : "backend offline"}
+              </button>
             )}
             <button
               onClick={() => setIngestOpen(true)}
@@ -227,6 +423,22 @@ export default function ChatInterface() {
             </button>
           </div>
         </header>
+
+        {backendStatus === "disconnected" && backendError && (
+          <div className="flex items-center justify-between gap-3 border-b border-rose/30 bg-rose/10 px-6 py-2.5 text-xs text-rose">
+            <div className="flex items-center gap-2">
+              <AlertTriangle size={14} className="shrink-0" />
+              <span>{backendError}</span>
+            </div>
+            <button
+              onClick={checkConnection}
+              className="flex shrink-0 items-center gap-1 rounded-md border border-rose/40 px-2.5 py-1 font-mono text-[11px] hover:bg-rose/20 transition-colors"
+            >
+              <RefreshCw size={11} />
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Messages */}
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-6">
@@ -294,6 +506,12 @@ export default function ChatInterface() {
       </div>
 
       {/* Execution trace drawer */}
+      {traceOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm lg:hidden"
+          onClick={() => setTraceOpen(false)}
+        />
+      )}
       <div className="hidden lg:block lg:w-96 lg:shrink-0" />
       <ExecutionGraph
         steps={liveSteps}

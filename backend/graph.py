@@ -24,12 +24,13 @@ from langgraph.graph import END, StateGraph
 from config import get_settings
 from models import GraphState
 from nodes import (
-    check_answer_quality_node,
-    check_groundedness_node,
     generate_answer_node,
     grade_documents_node,
     retrieve_node,
     rewrite_query_node,
+    run_parallel_reflection,
+    stream_generate_answer,
+    to_source_documents,
     web_search_node,
 )
 
@@ -72,8 +73,7 @@ def build_graph():
     workflow.add_node("rewrite_query", rewrite_query_node)
     workflow.add_node("web_search", web_search_node)
     workflow.add_node("generate_answer", generate_answer_node)
-    workflow.add_node("check_groundedness", check_groundedness_node)
-    workflow.add_node("check_answer_quality", check_answer_quality_node)
+    workflow.add_node("reflect", run_parallel_reflection)
     workflow.add_node("bump_retry", bump_retry)
 
     workflow.set_entry_point("retrieve")
@@ -92,11 +92,10 @@ def build_graph():
     workflow.add_edge("rewrite_query", "web_search")
     workflow.add_edge("web_search", "generate_answer")
 
-    # Self-RAG reflection branch
-    workflow.add_edge("generate_answer", "check_groundedness")
-    workflow.add_edge("check_groundedness", "check_answer_quality")
+    # Self-RAG reflection branch (parallel groundedness + quality)
+    workflow.add_edge("generate_answer", "reflect")
     workflow.add_conditional_edges(
-        "check_answer_quality",
+        "reflect",
         route_after_reflection,
         {
             "end": END,
@@ -112,12 +111,65 @@ def build_graph():
 crag_self_rag_graph = build_graph()
 
 
-def run_graph(query: str) -> GraphState:
+def run_graph(
+    query: str, chat_history: list[dict[str, str]] | None = None
+) -> GraphState:
     settings = get_settings()
     initial_state = GraphState(
         query=query,
         original_query=query,
+        chat_history=chat_history or [],
         max_retries=settings.max_self_rag_retries,
     )
     final_state_dict = crag_self_rag_graph.invoke(initial_state)
     return GraphState(**final_state_dict)
+
+
+def run_graph_stream(
+    query: str, chat_history: list[dict[str, str]] | None = None
+):
+    """Execute the CRAG + Self-RAG pipeline while yielding step, source,
+    token, retry, and completion events for SSE streaming."""
+    settings = get_settings()
+    state = GraphState(
+        query=query,
+        original_query=query,
+        chat_history=chat_history or [],
+        max_retries=settings.max_self_rag_retries,
+    )
+
+    state = retrieve_node(state)
+    yield {"event": "step", "data": state.steps[-1].model_dump()}
+
+    state = grade_documents_node(state)
+    yield {"event": "step", "data": state.steps[-1].model_dump()}
+
+    if state.grade != "yes":
+        state = rewrite_query_node(state)
+        yield {"event": "step", "data": state.steps[-1].model_dump()}
+        state = web_search_node(state)
+        yield {"event": "step", "data": state.steps[-1].model_dump()}
+
+    yield {
+        "event": "sources",
+        "data": [s.model_dump() for s in to_source_documents(state)],
+    }
+
+    while True:
+        for token in stream_generate_answer(state):
+            yield {"event": "token", "data": {"token": token}}
+        yield {"event": "step", "data": state.steps[-1].model_dump()}
+
+        prev_steps = len(state.steps)
+        state = run_parallel_reflection(state)
+        for step in state.steps[prev_steps:]:
+            yield {"event": "step", "data": step.model_dump()}
+
+        passed = state.groundedness == "yes" and state.answer_quality == "yes"
+        if passed or state.retry_count >= settings.max_self_rag_retries:
+            break
+
+        state = bump_retry(state)
+        yield {"event": "retry", "data": {"retry_count": state.retry_count}}
+
+    yield {"event": "done", "data": state}
