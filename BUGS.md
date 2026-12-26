@@ -101,3 +101,12 @@ This document lists all bugs and backend–frontend connectivity issues identifi
     - `thread_id` was only used to save messages to SQLite; prior messages were never loaded or passed into `run_graph` / `run_graph_stream`. Follow-up questions (e.g., `"What did they win it for?"`) lacked context during retrieval, grading, query rewriting, generation, and quality checking.
 30. **New chats stay permanently named `"New Chat"` in the sidebar (`backend/storage.py`, `backend/main.py`, `frontend/components/ChatInterface.tsx`)**
     - Clicking `+` created a `"New Chat"` thread, and sending the first question never updated the title in SQLite or the sidebar list.
+
+---
+
+## 7. Markdown Table Overflow & Short-Acknowledgment Fallback Bugs
+
+31. **GFM Markdown tables overflow the assistant `MessageBubble` container (`frontend/components/MessageBubble.tsx`, `frontend/app/globals.css`)**
+    - Wide Markdown tables rendered by `react-markdown` + `remark-gfm` had no horizontal scroll wrapper or table cell styles, causing tables to overflow outside the right border of the message bubble.
+32. **Short conversational acknowledgments like `"AlRight"`, `"ok"`, `"thanks"` trigger unnecessary Tavily web search (`backend/main.py`)**
+    - `_GREETING_PATTERN` only matched greetings (`hi`, `hello`, etc.), so conversational replies like `"AlRight"` fell through to FAISS + Tavily web search and returned unrelated company/web results. Added `_ACK_PATTERN` + `_conversational_fast_reply()` to handle short acknowledgments directly.

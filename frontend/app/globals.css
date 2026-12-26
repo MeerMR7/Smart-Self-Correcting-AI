@@ -63,3 +63,23 @@ body {
 .prose-invert-tight strong {
   color: #f5f7fa;
 }
+.prose-invert-tight table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+.prose-invert-tight th,
+.prose-invert-tight td {
+  border-bottom: 1px solid #232833;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+.prose-invert-tight th {
+  background: #171b24;
+  color: #f5f7fa;
+  font-weight: 600;
+}
+.prose-invert-tight tr:last-child td {
+  border-bottom: none;
+}

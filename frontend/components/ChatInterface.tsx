@@ -115,11 +115,14 @@ export default function ChatInterface() {
       let threadId = activeConversationId;
       const cleanQuery = query.trim().replace(/\s+/g, " ");
       const autoTitle = cleanQuery.length > 48 ? `${cleanQuery.slice(0, 45)}...` : cleanQuery;
-      const isGreeting = /^\s*(hi|hii|hey|heya|hello|helo|yo|sup|good morning|good afternoon|good evening|greetings)[\s!.,]*$/i.test(query);
+      const isConversational =
+        /^\s*(hi|hii|hey|heya|hello|helo|yo|sup|good morning|good afternoon|good evening|greetings|ok|okay|k|kk|alright|alrighty|all right|sure|fine|cool|great|nice|awesome|perfect|got it|sounds good|understood|thanks|thank you|thx|ty|bye|goodbye|see you|np|no problem)[\s!.,]*$/i.test(
+          query
+        );
 
       if (threadId === null) {
         try {
-          const title = (!isGreeting && autoTitle) || "New Chat";
+          const title = (!isConversational && autoTitle) || "New Chat";
           const created = await createConversation(title);
           if (requestTokenRef.current !== myToken) return;
           threadId = created.id;
@@ -131,7 +134,7 @@ export default function ChatInterface() {
         } catch {
           // Proceed statelessly if conversation creation fails
         }
-      } else if (!isGreeting && autoTitle) {
+      } else if (!isConversational && autoTitle) {
         setConversations((prev) =>
           prev.map((c) =>
             c.id === threadId && (!c.title || c.title === "New Chat")

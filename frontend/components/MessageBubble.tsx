@@ -43,7 +43,16 @@ export default function MessageBubble({ message }: { message: ChatMessage }) {
           ) : (
             <>
               <div className="prose-invert-tight text-[15px] text-base-100 leading-relaxed">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    table: ({ node: _node, ...props }) => (
+                      <div className="my-2 w-full overflow-x-auto rounded-lg border border-base-700 bg-base-900/60">
+                        <table {...props} />
+                      </div>
+                    ),
+                  }}
+                >
                   {message.content}
                 </ReactMarkdown>
               </div>

@@ -52,10 +52,17 @@ _GREETING_PATTERN = re.compile(
     r"^\s*(hi|hii|hey|heya|hello|helo|yo|sup|good morning|good afternoon|good evening|greetings)[\s!.,]*$",
     re.IGNORECASE,
 )
+_ACK_PATTERN = re.compile(
+    r"^\s*(ok|okay|k|kk|alright|alrighty|all right|sure|fine|cool|great|nice|awesome|perfect|got it|sounds good|understood|thanks|thank you|thx|ty|bye|goodbye|see you|np|no problem)[\s!.,]*$",
+    re.IGNORECASE,
+)
 _GREETING_RESPONSE = (
     "Hi! I'm the **Smart Self-Correcting AI** — ask me a real question and "
     "I'll retrieve context, grade its relevance, fall back to web search if "
     "needed, and run a Self-RAG reflection pass before answering."
+)
+_ACK_RESPONSE = (
+    "Got it! Let me know whenever you have another question or want to ingest a document."
 )
 def _warmup_models() -> None:
     """Preload FAISS + embeddings and LLM client in the background on startup."""
@@ -141,7 +148,7 @@ def _load_history_and_auto_title(thread_id: str | None, query: str) -> list[dict
         cid = int(thread_id)
         msgs = get_messages(cid)
         history = [{"role": m["role"], "content": m["content"]} for m in msgs[-6:]]
-        if not _GREETING_PATTERN.match(query):
+        if not _conversational_fast_reply(query):
             current_title = get_conversation_title(cid)
             if not current_title or current_title == "New Chat":
                 clean = " ".join(query.strip().split())
@@ -151,6 +158,15 @@ def _load_history_and_auto_title(thread_id: str | None, query: str) -> list[dict
         return history
     except Exception:
         return []
+
+
+def _conversational_fast_reply(query: str) -> tuple[str, str] | None:
+    """Return (node_name, reply_text) for greetings or short acknowledgments."""
+    if _GREETING_PATTERN.match(query):
+        return ("greeting", _GREETING_RESPONSE)
+    if _ACK_PATTERN.match(query):
+        return ("acknowledgment", _ACK_RESPONSE)
+    return None
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -168,19 +184,21 @@ def chat(request: ChatRequest):
             # non-fatal — proceed even if storage fails
             pass
 
-    if _GREETING_PATTERN.match(request.query):
+    fast_reply = _conversational_fast_reply(request.query)
+    if fast_reply is not None:
+        node_name, reply_text = fast_reply
         if request.thread_id is not None:
             try:
-                add_message(int(request.thread_id), "assistant", _GREETING_RESPONSE)
+                add_message(int(request.thread_id), "assistant", reply_text)
             except Exception:
                 pass
         return ChatResponse(
-            answer=_GREETING_RESPONSE,
+            answer=reply_text,
             sources=[],
             steps=[
                 GraphStep(
-                    node="greeting",
-                    label="Detected greeting — skipping full pipeline",
+                    node=node_name,
+                    label=f"Detected {node_name} — skipping full pipeline",
                     status="done",
                 )
             ],
@@ -240,23 +258,25 @@ def chat_stream(request: ChatRequest):
             pass
 
     def event_generator():
-        if _GREETING_PATTERN.match(request.query):
+        fast_reply = _conversational_fast_reply(request.query)
+        if fast_reply is not None:
+            node_name, reply_text = fast_reply
             if request.thread_id is not None:
                 try:
-                    add_message(int(request.thread_id), "assistant", _GREETING_RESPONSE)
+                    add_message(int(request.thread_id), "assistant", reply_text)
                 except Exception:
                     pass
             step = GraphStep(
-                node="greeting",
-                label="Detected greeting — skipping full pipeline",
+                node=node_name,
+                label=f"Detected {node_name} — skipping full pipeline",
                 status="done",
             )
             yield _sse_line("step", step.model_dump())
-            yield _sse_line("token", {"token": _GREETING_RESPONSE})
+            yield _sse_line("token", {"token": reply_text})
             yield _sse_line(
                 "done",
                 ChatResponse(
-                    answer=_GREETING_RESPONSE,
+                    answer=reply_text,
                     sources=[],
                     steps=[step],
                     used_web_search=False,
